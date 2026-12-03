@@ -812,6 +812,109 @@ with st.sidebar:
             st.markdown(f"**🔡 Common themes:** {words_str}")
 
     st.divider()
+    with st.expander("📦 Backup & Import Vault", expanded=False):
+        if _is_guest:
+            _export_payload = {
+                "format": "mindlog_vault_v1",
+                "username": "guest",
+                "display_name": "Guest",
+                "exported_at": datetime.now().isoformat(),
+                "entries": st.session_state.guest_entries,
+                "chat_messages": [
+                    {
+                        "created_at": datetime.now().isoformat(),
+                        "role": m.get("role", "user"),
+                        "content": m.get("content", ""),
+                        "mood_score": m.get("mood_score"),
+                        "sentiment": m.get("sentiment"),
+                        "emotions": ", ".join(m.get("emotions", [])) if isinstance(m.get("emotions"), list) else (m.get("emotions") or ""),
+                    }
+                    for m in st.session_state.messages
+                ],
+                "nudges": [],
+                "wellness_sessions": [],
+                "cbt_reframes": st.session_state.guest_reframes,
+            }
+            _export_name = "mindlog_vault_guest.json"
+        else:
+            _export_payload = db.export_user_vault(user_id=_active_user_id)
+            _export_name = f"mindlog_vault_{_current_user['username']}.json"
+
+        st.download_button(
+            "⬇️ Export Backup (.json)",
+            data=json.dumps(_export_payload, ensure_ascii=False, indent=2),
+            file_name=_export_name,
+            mime="application/json",
+            use_container_width=True,
+            key="export_vault_btn",
+        )
+
+        uploaded_vault = st.file_uploader(
+            "Import old entries (.json or mindlog.db)",
+            type=["json", "db"],
+            key="vault_file_uploader",
+        )
+        if uploaded_vault is not None and st.button("📥 Import Into My Account", use_container_width=True, key="import_vault_btn"):
+            try:
+                raw_bytes = uploaded_vault.getvalue()
+                if uploaded_vault.name.lower().endswith(".db"):
+                    vault_data = db.read_vault_from_sqlite_bytes(raw_bytes)
+                else:
+                    vault_data = json.loads(raw_bytes.decode("utf-8"))
+
+                if _is_guest:
+                    seen_e = {(e.get("created_at"), e.get("content")) for e in st.session_state.guest_entries}
+                    imp_e = 0
+                    for e in vault_data.get("entries", []):
+                        k = (e.get("created_at"), e.get("content"))
+                        if k[1] and k not in seen_e:
+                            st.session_state.guest_entries.append(e)
+                            seen_e.add(k)
+                            imp_e += 1
+                    seen_m = {(m.get("role"), m.get("content")) for m in st.session_state.messages}
+                    imp_m = 0
+                    for m in vault_data.get("chat_messages", []):
+                        ems = m.get("emotions") or ""
+                        em_list = [x.strip() for x in ems.split(",") if x.strip()] if isinstance(ems, str) else list(ems)
+                        km = (m.get("role", "user"), m.get("content", ""))
+                        if km[1] and km not in seen_m:
+                            st.session_state.messages.append({
+                                "role": km[0],
+                                "content": km[1],
+                                "mood_score": m.get("mood_score"),
+                                "sentiment": m.get("sentiment"),
+                                "emotions": em_list,
+                            })
+                            seen_m.add(km)
+                            imp_m += 1
+                    sess_list = vault_data.get("wellness_sessions", [])
+                    st.session_state.guest_wellness_stats["sessions"] += len(sess_list)
+                    st.session_state.guest_wellness_stats["minutes"] = round(
+                        st.session_state.guest_wellness_stats["minutes"] + sum(int(s.get("duration_sec", 60)) for s in sess_list) / 60.0,
+                        1,
+                    )
+                    for rf in vault_data.get("cbt_reframes", []):
+                        st.session_state.guest_reframes.append(rf)
+                    st.session_state.guest_wellness_stats["reframes"] = len(st.session_state.guest_reframes)
+                    if st.session_state.guest_entries:
+                        st.session_state.last_mood = st.session_state.guest_entries[-1].get("mood_score")
+                    st.success(f"Imported {imp_e} entries and {imp_m} chat messages into session!")
+                else:
+                    res_counts = db.import_user_vault(vault_data, user_id=_active_user_id)
+                    st.session_state.messages = db.load_chat_messages(user_id=_active_user_id)
+                    latest_df = db.get_all_entries(user_id=_active_user_id)
+                    if not latest_df.empty:
+                        st.session_state.last_mood = float(latest_df.tail(1)["mood_score"].values[0])
+                    st.success(
+                        f"Imported {res_counts['entries']} entries, "
+                        f"{res_counts['chat_messages']} chats, "
+                        f"{res_counts['wellness_sessions']} resets!"
+                    )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not import file: {exc}")
+
+    st.divider()
     st.caption("🛡️ *MindLog is a journaling tool, not a mental health service.*")
 
     # ── New Conversation button ────────────────────────────────────────────

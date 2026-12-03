@@ -574,3 +574,269 @@ def load_cbt_reframes(limit: int = 10, user_id: Optional[int] = None) -> list[di
                 (limit,),
             ).fetchall()
     return [dict(r) for r in rows]
+
+
+# ── Cross-Device Vault Export & Import ────────────────────────────────────────
+def export_user_vault(user_id: Optional[int] = None) -> dict:
+    """Export all journal entries, chat history, nudges, wellness sessions, and CBT reframes."""
+    where = "WHERE user_id = ?" if user_id is not None else ""
+    params = (user_id,) if user_id is not None else ()
+    username = "guest"
+    display_name = "MindLog User"
+
+    with _connect() as conn:
+        if user_id is not None:
+            u = conn.execute(
+                "SELECT username, display_name FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if u:
+                username = u["username"]
+                display_name = u["display_name"]
+
+        entries = [
+            dict(r) for r in conn.execute(
+                f"SELECT created_at, entry_date, content, mood_score, compound, sentiment, emotions "
+                f"FROM entries {where} ORDER BY created_at ASC",
+                params,
+            ).fetchall()
+        ]
+        chat_messages = [
+            dict(r) for r in conn.execute(
+                f"SELECT created_at, role, content, mood_score, sentiment, emotions "
+                f"FROM chat_messages {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
+        ]
+        nudges = [
+            dict(r) for r in conn.execute(
+                f"SELECT triggered_at, reason FROM nudges {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
+        ]
+        wellness_sessions = [
+            dict(r) for r in conn.execute(
+                f"SELECT created_at, session_type, protocol_name, duration_sec, mood_before, mood_after "
+                f"FROM wellness_sessions {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
+        ]
+        cbt_reframes = [
+            dict(r) for r in conn.execute(
+                f"SELECT created_at, automatic_thought, distortion_type, reframed_thought "
+                f"FROM cbt_reframes {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
+        ]
+
+    return {
+        "format": "mindlog_vault_v1",
+        "username": username,
+        "display_name": display_name,
+        "exported_at": datetime.now().isoformat(),
+        "entries": entries,
+        "chat_messages": chat_messages,
+        "nudges": nudges,
+        "wellness_sessions": wellness_sessions,
+        "cbt_reframes": cbt_reframes,
+    }
+
+
+def read_vault_from_sqlite_bytes(raw_bytes: bytes) -> dict:
+    """Parse an uploaded MindLog .db file and return a normalized vault dictionary."""
+    import os
+    import tempfile
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_path = tmp.name
+    tmp.write(raw_bytes)
+    tmp.close()
+
+    try:
+        conn = sqlite3.connect(tmp_path)
+        conn.row_factory = sqlite3.Row
+        tables = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+
+        target_uid = None
+        username = "imported"
+        display_name = "MindLog User"
+        if "entries" in tables:
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(entries)").fetchall()}
+            if "user_id" in cols:
+                top_uid = conn.execute(
+                    "SELECT user_id, COUNT(*) AS cnt FROM entries WHERE user_id IS NOT NULL "
+                    "GROUP BY user_id ORDER BY cnt DESC LIMIT 1"
+                ).fetchone()
+                if top_uid:
+                    target_uid = top_uid["user_id"]
+
+        if target_uid is not None and "users" in tables:
+            u = conn.execute(
+                "SELECT username, display_name FROM users WHERE id = ?",
+                (target_uid,),
+            ).fetchone()
+            if u:
+                username = u["username"]
+                display_name = u["display_name"]
+
+        def _fetch(table_name: str, cols_sql: str, order_col: str) -> list[dict]:
+            if table_name not in tables:
+                return []
+            t_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+            if target_uid is not None and "user_id" in t_cols:
+                rows = conn.execute(
+                    f"SELECT {cols_sql} FROM {table_name} WHERE user_id = ? OR user_id IS NULL ORDER BY {order_col} ASC",
+                    (target_uid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {cols_sql} FROM {table_name} ORDER BY {order_col} ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        entries = _fetch("entries", "created_at, entry_date, content, mood_score, compound, sentiment, emotions", "created_at")
+        chat_messages = _fetch("chat_messages", "created_at, role, content, mood_score, sentiment, emotions", "id")
+        nudges = _fetch("nudges", "triggered_at, reason", "id")
+        wellness_sessions = _fetch("wellness_sessions", "created_at, session_type, protocol_name, duration_sec, mood_before, mood_after", "id")
+        cbt_reframes = _fetch("cbt_reframes", "created_at, automatic_thought, distortion_type, reframed_thought", "id")
+        conn.close()
+
+        return {
+            "format": "mindlog_vault_v1",
+            "username": username,
+            "display_name": display_name,
+            "exported_at": datetime.now().isoformat(),
+            "entries": entries,
+            "chat_messages": chat_messages,
+            "nudges": nudges,
+            "wellness_sessions": wellness_sessions,
+            "cbt_reframes": cbt_reframes,
+        }
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def import_user_vault(vault_data: dict, user_id: Optional[int] = None) -> dict:
+    """Import entries, chat history, nudges, wellness sessions, and reframes without duplicating existing rows."""
+    counts = {"entries": 0, "chat_messages": 0, "nudges": 0, "wellness_sessions": 0, "cbt_reframes": 0}
+    where = "WHERE user_id = ?" if user_id is not None else "WHERE user_id IS NULL"
+    params = (user_id,) if user_id is not None else ()
+
+    with _connect() as conn:
+        existing_entries = {
+            (r["created_at"], r["content"])
+            for r in conn.execute(f"SELECT created_at, content FROM entries {where}", params).fetchall()
+        }
+        for e in vault_data.get("entries", []):
+            key = (str(e.get("created_at", "")), str(e.get("content", "")))
+            if not key[1] or key in existing_entries:
+                continue
+            conn.execute(
+                """INSERT INTO entries (user_id, created_at, entry_date, content, mood_score, compound, sentiment, emotions)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    user_id,
+                    key[0] or datetime.now().isoformat(),
+                    str(e.get("entry_date") or key[0][:10] or datetime.now().date().isoformat()),
+                    key[1],
+                    float(e.get("mood_score", 5.5)),
+                    float(e.get("compound", 0.0)),
+                    str(e.get("sentiment", "neutral")),
+                    str(e.get("emotions", "")),
+                ),
+            )
+            existing_entries.add(key)
+            counts["entries"] += 1
+
+        existing_chats = {
+            (r["created_at"], r["role"], r["content"])
+            for r in conn.execute(f"SELECT created_at, role, content FROM chat_messages {where}", params).fetchall()
+        }
+        for m in vault_data.get("chat_messages", []):
+            key = (str(m.get("created_at", "")), str(m.get("role", "user")), str(m.get("content", "")))
+            if not key[2] or key in existing_chats:
+                continue
+            conn.execute(
+                """INSERT INTO chat_messages (user_id, created_at, role, content, mood_score, sentiment, emotions)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    user_id,
+                    key[0] or datetime.now().isoformat(),
+                    key[1],
+                    key[2],
+                    m.get("mood_score"),
+                    m.get("sentiment"),
+                    m.get("emotions") or "",
+                ),
+            )
+            existing_chats.add(key)
+            counts["chat_messages"] += 1
+
+        existing_nudges = {
+            (r["triggered_at"], r["reason"])
+            for r in conn.execute(f"SELECT triggered_at, reason FROM nudges {where}", params).fetchall()
+        }
+        for n in vault_data.get("nudges", []):
+            key = (str(n.get("triggered_at", "")), str(n.get("reason", "")))
+            if not key[1] or key in existing_nudges:
+                continue
+            conn.execute(
+                "INSERT INTO nudges (user_id, triggered_at, reason) VALUES (?, ?, ?)",
+                (user_id, key[0] or datetime.now().isoformat(), key[1]),
+            )
+            existing_nudges.add(key)
+            counts["nudges"] += 1
+
+        existing_sessions = {
+            (r["created_at"], r["session_type"], r["protocol_name"])
+            for r in conn.execute(
+                f"SELECT created_at, session_type, protocol_name FROM wellness_sessions {where}", params
+            ).fetchall()
+        }
+        for s in vault_data.get("wellness_sessions", []):
+            key = (str(s.get("created_at", "")), str(s.get("session_type", "")), str(s.get("protocol_name", "")))
+            if not key[2] or key in existing_sessions:
+                continue
+            conn.execute(
+                """INSERT INTO wellness_sessions (user_id, created_at, session_type, protocol_name, duration_sec, mood_before, mood_after)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    user_id,
+                    key[0] or datetime.now().isoformat(),
+                    key[1] or "breathing",
+                    key[2],
+                    int(s.get("duration_sec", 60)),
+                    s.get("mood_before"),
+                    s.get("mood_after"),
+                ),
+            )
+            existing_sessions.add(key)
+            counts["wellness_sessions"] += 1
+
+        existing_reframes = {
+            (r["created_at"], r["automatic_thought"])
+            for r in conn.execute(f"SELECT created_at, automatic_thought FROM cbt_reframes {where}", params).fetchall()
+        }
+        for rf in vault_data.get("cbt_reframes", []):
+            key = (str(rf.get("created_at", "")), str(rf.get("automatic_thought", "")))
+            if not key[1] or key in existing_reframes:
+                continue
+            conn.execute(
+                """INSERT INTO cbt_reframes (user_id, created_at, automatic_thought, distortion_type, reframed_thought)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    user_id,
+                    key[0] or datetime.now().isoformat(),
+                    key[1],
+                    str(rf.get("distortion_type", "General Stress Thought")),
+                    str(rf.get("reframed_thought", "")),
+                ),
+            )
+            existing_reframes.add(key)
+            counts["cbt_reframes"] += 1
+
+        conn.commit()
+    return counts
